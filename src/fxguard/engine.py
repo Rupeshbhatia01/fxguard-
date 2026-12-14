@@ -8,7 +8,7 @@ from datetime import datetime
 from fxguard.candles import CandleAggregator
 from fxguard.liquidity import LiquidityEngine, LiquidityUpdate
 from fxguard.risk import RiskManager, pip_value_per_unit
-from fxguard.sessions import MarketConditionFilter
+from fxguard.sessions import MarketConditionFilter, TrendFilter
 from fxguard.types import (
     ApprovedOrder,
     LiquidityHealth,
@@ -67,8 +67,18 @@ class TradeLogEntry:
 class DryRunBroker:
     """Simulated FX broker tracking positions, SL/TP hits, P&L, and trade logs."""
 
-    def __init__(self, *, account_currency: str = "USD") -> None:
+    def __init__(
+        self,
+        *,
+        account_currency: str = "USD",
+        break_even_trigger_pips: float | None = None,
+        break_even_offset_pips: float = 0.0,
+        trailing_stop_pips: float | None = None,
+    ) -> None:
         self.account_currency = account_currency.strip().upper()
+        self.break_even_trigger_pips = break_even_trigger_pips
+        self.break_even_offset_pips = break_even_offset_pips
+        self.trailing_stop_pips = trailing_stop_pips
         self._positions: dict[str, Position] = {}
         self._closed: list[Position] = []
         self._logs: list[TradeLogEntry] = []
@@ -167,11 +177,49 @@ class DryRunBroker:
                 )
                 closed_now.append(pos)
             else:
+                self._manage_dynamic_stop(pos, exit_price)
                 pos.unrealized_pnl = self._compute_pnl(
                     pos, exit_price, quote_to_account_rate=quote_to_account_rate
                 )
 
         return closed_now
+
+    def _manage_dynamic_stop(self, pos: Position, mark_price: float) -> None:
+        """Apply optional break-even and trailing stop protection strictly on live ticks."""
+        favorable_pips = price_to_pips(
+            pos.symbol,
+            (mark_price - pos.entry_price)
+            if pos.side == SignalAction.BUY
+            else (pos.entry_price - mark_price),
+        )
+        if (
+            self.break_even_trigger_pips is not None
+            and favorable_pips >= self.break_even_trigger_pips
+        ):
+            offset = pips_to_price(pos.symbol, self.break_even_offset_pips)
+            be_stop = (
+                pos.entry_price + offset
+                if pos.side == SignalAction.BUY
+                else pos.entry_price - offset
+            )
+            if pos.side == SignalAction.BUY and (pos.stop_loss is None or be_stop > pos.stop_loss):
+                pos.stop_loss = be_stop
+            elif pos.side == SignalAction.SELL and (pos.stop_loss is None or be_stop < pos.stop_loss):
+                pos.stop_loss = be_stop
+
+        if self.trailing_stop_pips is not None and favorable_pips > 0:
+            trail_dist = pips_to_price(pos.symbol, self.trailing_stop_pips)
+            trail_stop = (
+                mark_price - trail_dist
+                if pos.side == SignalAction.BUY
+                else mark_price + trail_dist
+            )
+            if pos.side == SignalAction.BUY and (pos.stop_loss is None or trail_stop > pos.stop_loss):
+                pos.stop_loss = trail_stop
+            elif pos.side == SignalAction.SELL and (
+                pos.stop_loss is None or trail_stop < pos.stop_loss
+            ):
+                pos.stop_loss = trail_stop
 
     def close_symbol_positions(
         self,
@@ -271,25 +319,32 @@ class ExecutionEngine:
         aggregator: CandleAggregator | None = None,
         liquidity: LiquidityEngine | None = None,
         market_filter: MarketConditionFilter | None = None,
+        trend_filter: TrendFilter | None = None,
         risk_manager: RiskManager | None = None,
         broker: DryRunBroker | None = None,
         require_sweep: bool = False,
         sweep_max_age_seconds: float = 900.0,
+        consume_sweeps: bool = True,
+        allow_hedging: bool = False,
         auto_execute: bool = True,
     ) -> None:
         self.aggregator = aggregator or CandleAggregator()
         self.liquidity = liquidity or LiquidityEngine()
         self.market_filter = market_filter or MarketConditionFilter()
+        self.trend_filter = trend_filter
         self.risk_manager = risk_manager or RiskManager(initial_balance=10_000.0)
         self.broker = broker or DryRunBroker(
             account_currency=self.risk_manager.config.account_currency
         )
         self.require_sweep = require_sweep
         self.sweep_max_age_seconds = sweep_max_age_seconds
+        self.consume_sweeps = consume_sweeps
+        self.allow_hedging = allow_hedging
         self.auto_execute = auto_execute
 
         self._last_tick: dict[str, Tick] = {}
         self._prev_tick: dict[str, Tick] = {}
+        self._consumed_sweep_ids: set[str] = set()
         self._order_seq: int = 0
 
     def on_tick(
@@ -306,6 +361,8 @@ class ExecutionEngine:
 
         health = self.liquidity.on_tick(tick)
         closed_bar = self.aggregator.on_tick(tick)
+        if closed_bar is not None and self.trend_filter is not None:
+            self.trend_filter.on_bar_close(closed_bar)
         bar_update = self.liquidity.on_bar_close(closed_bar) if closed_bar is not None else None
 
         closed_positions = self.broker.on_tick(
@@ -385,6 +442,16 @@ class ExecutionEngine:
         if not filter_res.passed:
             reasons.extend(filter_res.reasons)
 
+        # 1b. Optional closed-bar trend alignment guard
+        if self.trend_filter is not None and not self.trend_filter.allows(sym, signal.action):
+            reasons.append(f"Signal {signal.action.value} opposes closed-bar EMA trend")
+
+        # 1c. Optional anti-hedging guard
+        if not self.allow_hedging:
+            opposite = SignalAction.SELL if signal.action == SignalAction.BUY else SignalAction.BUY
+            if any(p.symbol == sym and p.side == opposite for p in self.broker.open_positions):
+                reasons.append(f"Opposite {opposite.value} position already open for {sym}")
+
         # 2. Optional confirmed liquidity sweep requirement
         supporting_sweep: LiquiditySweepEvent | None = None
         if self.require_sweep:
@@ -444,6 +511,8 @@ class ExecutionEngine:
         )
 
         if self.auto_execute:
+            if self.consume_sweeps and supporting_sweep is not None:
+                self._consumed_sweep_ids.add(supporting_sweep.level.level_id)
             self.broker.open_position(order, signal.timestamp)
             self.risk_manager.update_portfolio_state(
                 open_positions_count=len(self.broker.open_positions),
@@ -460,6 +529,8 @@ class ExecutionEngine:
         sweeps = self.liquidity.recent_sweeps(signal.symbol)
         for sw in reversed(sweeps):
             if sw.direction != required_dir:
+                continue
+            if self.consume_sweeps and sw.level.level_id in self._consumed_sweep_ids:
                 continue
             age = (signal.timestamp - sw.detected_at).total_seconds()
             if 0 <= age <= self.sweep_max_age_seconds:

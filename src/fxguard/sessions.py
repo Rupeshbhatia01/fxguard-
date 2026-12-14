@@ -6,11 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime, time
 
 from fxguard.types import (
+    Candle,
     FilterResult,
     FXSession,
     LiquidityHealth,
+    SignalAction,
     Tick,
     ensure_utc,
+    normalize_symbol,
     price_to_pips,
 )
 
@@ -73,8 +76,73 @@ def is_rollover_window(
     return t >= start_utc or t < end_utc
 
 
+@dataclass(frozen=True, slots=True)
+class NewsBlackoutWindow:
+    """UTC time window around a scheduled high-impact news event (e.g. CPI, FOMC)."""
+
+    start_utc: datetime
+    end_utc: datetime
+    label: str = "High-Impact News"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "start_utc", ensure_utc(self.start_utc))
+        object.__setattr__(self, "end_utc", ensure_utc(self.end_utc))
+        if self.end_utc <= self.start_utc:
+            raise ValueError("NewsBlackoutWindow end_utc must be after start_utc")
+
+    def contains(self, ts: datetime) -> bool:
+        utc_ts = ensure_utc(ts)
+        return self.start_utc <= utc_ts < self.end_utc
+
+
+class TrendFilter:
+    """Causal, closed-bar dual-EMA trend bias filter (zero lookahead)."""
+
+    def __init__(self, *, fast_period: int = 20, slow_period: int = 50) -> None:
+        if fast_period < 1 or slow_period <= fast_period:
+            raise ValueError("Require 1 <= fast_period < slow_period")
+        self.fast_period = fast_period
+        self.slow_period = slow_period
+        self._fast_k = 2.0 / (fast_period + 1)
+        self._slow_k = 2.0 / (slow_period + 1)
+        self._fast_ema: dict[str, float] = {}
+        self._slow_ema: dict[str, float] = {}
+        self._bar_count: dict[str, int] = {}
+
+    def on_bar_close(self, bar: Candle) -> None:
+        """Update EMAs strictly from a closed candle."""
+        if not bar.is_closed:
+            raise ValueError("TrendFilter.on_bar_close requires a closed candle")
+        sym = bar.symbol
+        count = self._bar_count.get(sym, 0) + 1
+        self._bar_count[sym] = count
+        if sym not in self._fast_ema:
+            self._fast_ema[sym] = bar.close
+            self._slow_ema[sym] = bar.close
+        else:
+            self._fast_ema[sym] = bar.close * self._fast_k + self._fast_ema[sym] * (1.0 - self._fast_k)
+            self._slow_ema[sym] = bar.close * self._slow_k + self._slow_ema[sym] * (1.0 - self._slow_k)
+
+    def is_ready(self, symbol: str) -> bool:
+        """Return True once at least `slow_period` closed bars have been processed."""
+        return self._bar_count.get(normalize_symbol(symbol), 0) >= self.slow_period
+
+    def allows(self, symbol: str, action: SignalAction) -> bool:
+        """Return True if `action` aligns with the current closed-bar EMA trend (or not yet ready)."""
+        sym = normalize_symbol(symbol)
+        if not self.is_ready(sym):
+            return True
+        fast = self._fast_ema[sym]
+        slow = self._slow_ema[sym]
+        if action == SignalAction.BUY:
+            return fast > slow
+        if action == SignalAction.SELL:
+            return fast < slow
+        return True
+
+
 class MarketConditionFilter:
-    """Configurable guardrails for sessions, rollover, spread, spikes, and liquidity."""
+    """Configurable guardrails for sessions, rollover, news, spread, spikes, and liquidity."""
 
     def __init__(
         self,
@@ -87,6 +155,7 @@ class MarketConditionFilter:
         max_spread_pips: float | None = 3.0,
         max_tick_jump_pips: float | None = 25.0,
         block_thin_liquidity: bool = True,
+        news_blackouts: tuple[NewsBlackoutWindow, ...] = (),
         session_windows: tuple[SessionWindow, ...] = DEFAULT_SESSION_WINDOWS,
     ) -> None:
         self.allowed_sessions = allowed_sessions
@@ -97,6 +166,7 @@ class MarketConditionFilter:
         self.max_spread_pips = max_spread_pips
         self.max_tick_jump_pips = max_tick_jump_pips
         self.block_thin_liquidity = block_thin_liquidity
+        self.news_blackouts = news_blackouts
         self.session_windows = session_windows
 
     def evaluate(
@@ -117,6 +187,11 @@ class MarketConditionFilter:
 
         if self.block_rollover and in_rollover:
             reasons.append("Market is in daily FX rollover window")
+
+        for nb in self.news_blackouts:
+            if nb.contains(tick.timestamp):
+                reasons.append(f"News blackout active: {nb.label}")
+                break
 
         if self.allowed_sessions is not None:
             if not any(s in self.allowed_sessions for s in active):

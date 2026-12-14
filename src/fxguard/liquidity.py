@@ -165,6 +165,7 @@ class LiquidityEngine:
         eq_tolerance_pips: float = 2.0,
         eq_max_age_bars: int = 100,
         sweep_reclaim_bars: int = 1,
+        min_sweep_wick_pips: float = 0.0,
         track_pdh_pdl: bool = True,
         track_session_levels: bool = True,
         tracked_sessions: tuple[FXSession, ...] = (
@@ -180,12 +181,15 @@ class LiquidityEngine:
             raise ValueError("eq_tolerance_pips must be >= 0")
         if sweep_reclaim_bars < 1:
             raise ValueError("sweep_reclaim_bars must be >= 1")
+        if min_sweep_wick_pips < 0:
+            raise ValueError("min_sweep_wick_pips must be >= 0")
 
         self.left_bars = left_bars
         self.right_bars = right_bars
         self.eq_tolerance_pips = eq_tolerance_pips
         self.eq_max_age_bars = eq_max_age_bars
         self.sweep_reclaim_bars = sweep_reclaim_bars
+        self.min_sweep_wick_pips = min_sweep_wick_pips
         self.track_pdh_pdl = track_pdh_pdl
         self.track_session_levels = track_session_levels
         self.tracked_sessions = tracked_sessions
@@ -290,19 +294,20 @@ class LiquidityEngine:
                     if reclaimed:
                         wick_pips = price_to_pips(bar.symbol, bar.high - lvl.price)
                         swept_lvl = self._set_status(st, lid, LiquidityStatus.SWEPT)
-                        sweeps.append(
-                            LiquiditySweepEvent(
-                                symbol=bar.symbol,
-                                level=swept_lvl,
-                                direction=SweepDirection.BEARISH,
-                                sweep_price=bar.high,
-                                close_price=bar.close,
-                                wick_beyond_pips=wick_pips,
-                                detected_at=bar.end_time,
-                                bar_index=bar.bar_index,
-                                bars_to_reclaim=1,
+                        if wick_pips >= self.min_sweep_wick_pips:
+                            sweeps.append(
+                                LiquiditySweepEvent(
+                                    symbol=bar.symbol,
+                                    level=swept_lvl,
+                                    direction=SweepDirection.BEARISH,
+                                    sweep_price=bar.high,
+                                    close_price=bar.close,
+                                    wick_beyond_pips=wick_pips,
+                                    detected_at=bar.end_time,
+                                    bar_index=bar.bar_index,
+                                    bars_to_reclaim=1,
+                                )
                             )
-                        )
                     elif self.sweep_reclaim_bars > 1:
                         st.pending_breaches[lid] = _PendingBreach(
                             level_id=lid,
@@ -319,19 +324,20 @@ class LiquidityEngine:
                         st.pending_breaches.pop(lid, None)
                         wick_pips = price_to_pips(bar.symbol, pending.extreme_price - lvl.price)
                         swept_lvl = self._set_status(st, lid, LiquidityStatus.SWEPT)
-                        sweeps.append(
-                            LiquiditySweepEvent(
-                                symbol=bar.symbol,
-                                level=swept_lvl,
-                                direction=SweepDirection.BEARISH,
-                                sweep_price=pending.extreme_price,
-                                close_price=bar.close,
-                                wick_beyond_pips=wick_pips,
-                                detected_at=bar.end_time,
-                                bar_index=bar.bar_index,
-                                bars_to_reclaim=elapsed,
+                        if wick_pips >= self.min_sweep_wick_pips:
+                            sweeps.append(
+                                LiquiditySweepEvent(
+                                    symbol=bar.symbol,
+                                    level=swept_lvl,
+                                    direction=SweepDirection.BEARISH,
+                                    sweep_price=pending.extreme_price,
+                                    close_price=bar.close,
+                                    wick_beyond_pips=wick_pips,
+                                    detected_at=bar.end_time,
+                                    bar_index=bar.bar_index,
+                                    bars_to_reclaim=elapsed,
+                                )
                             )
-                        )
                     elif elapsed >= self.sweep_reclaim_bars:
                         st.pending_breaches.pop(lid, None)
                         broken_lvl = self._set_status(st, lid, LiquidityStatus.BROKEN)
@@ -346,19 +352,20 @@ class LiquidityEngine:
                     if reclaimed:
                         wick_pips = price_to_pips(bar.symbol, lvl.price - bar.low)
                         swept_lvl = self._set_status(st, lid, LiquidityStatus.SWEPT)
-                        sweeps.append(
-                            LiquiditySweepEvent(
-                                symbol=bar.symbol,
-                                level=swept_lvl,
-                                direction=SweepDirection.BULLISH,
-                                sweep_price=bar.low,
-                                close_price=bar.close,
-                                wick_beyond_pips=wick_pips,
-                                detected_at=bar.end_time,
-                                bar_index=bar.bar_index,
-                                bars_to_reclaim=1,
+                        if wick_pips >= self.min_sweep_wick_pips:
+                            sweeps.append(
+                                LiquiditySweepEvent(
+                                    symbol=bar.symbol,
+                                    level=swept_lvl,
+                                    direction=SweepDirection.BULLISH,
+                                    sweep_price=bar.low,
+                                    close_price=bar.close,
+                                    wick_beyond_pips=wick_pips,
+                                    detected_at=bar.end_time,
+                                    bar_index=bar.bar_index,
+                                    bars_to_reclaim=1,
+                                )
                             )
-                        )
                     elif self.sweep_reclaim_bars > 1:
                         st.pending_breaches[lid] = _PendingBreach(
                             level_id=lid,
@@ -375,19 +382,20 @@ class LiquidityEngine:
                         st.pending_breaches.pop(lid, None)
                         wick_pips = price_to_pips(bar.symbol, lvl.price - pending.extreme_price)
                         swept_lvl = self._set_status(st, lid, LiquidityStatus.SWEPT)
-                        sweeps.append(
-                            LiquiditySweepEvent(
-                                symbol=bar.symbol,
-                                level=swept_lvl,
-                                direction=SweepDirection.BULLISH,
-                                sweep_price=pending.extreme_price,
-                                close_price=bar.close,
-                                wick_beyond_pips=wick_pips,
-                                detected_at=bar.end_time,
-                                bar_index=bar.bar_index,
-                                bars_to_reclaim=elapsed,
+                        if wick_pips >= self.min_sweep_wick_pips:
+                            sweeps.append(
+                                LiquiditySweepEvent(
+                                    symbol=bar.symbol,
+                                    level=swept_lvl,
+                                    direction=SweepDirection.BULLISH,
+                                    sweep_price=pending.extreme_price,
+                                    close_price=bar.close,
+                                    wick_beyond_pips=wick_pips,
+                                    detected_at=bar.end_time,
+                                    bar_index=bar.bar_index,
+                                    bars_to_reclaim=elapsed,
+                                )
                             )
-                        )
                     elif elapsed >= self.sweep_reclaim_bars:
                         st.pending_breaches.pop(lid, None)
                         broken_lvl = self._set_status(st, lid, LiquidityStatus.BROKEN)

@@ -5,10 +5,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fxguard import (
+    Candle,
     FXSession,
     LiquidityHealth,
     MarketConditionFilter,
+    NewsBlackoutWindow,
+    SignalAction,
     Tick,
+    Timeframe,
+    TrendFilter,
     active_sessions_at,
     is_overlap_session,
     is_rollover_window,
@@ -62,3 +67,41 @@ def test_market_condition_filter_rejections() -> None:
     res_bad = filt.evaluate(t_bad, prev_tick=t_ok, liquidity_health=thin)
     assert res_bad.passed is False
     assert len(res_bad.reasons) >= 4
+
+
+def test_news_blackout_and_trend_filter() -> None:
+    news_start = datetime(2026, 1, 5, 13, 25, tzinfo=timezone.utc)
+    news_end = datetime(2026, 1, 5, 13, 40, tzinfo=timezone.utc)
+    filt = MarketConditionFilter(
+        allowed_sessions=(FXSession.LONDON, FXSession.NEW_YORK),
+        news_blackouts=(NewsBlackoutWindow(news_start, news_end, label="US CPI"),),
+    )
+    t_news = Tick("EURUSD", datetime(2026, 1, 5, 13, 30, tzinfo=timezone.utc), 1.1000, 1.1001)
+    res_news = filt.evaluate(t_news)
+    assert res_news.passed is False
+    assert any("US CPI" in r for r in res_news.reasons)
+
+    tf = TrendFilter(fast_period=2, slow_period=4)
+    for i, price in enumerate([1.1050, 1.1040, 1.1020, 1.1000, 1.0980]):
+        tf.on_bar_close(
+            Candle(
+                symbol="EURUSD",
+                timeframe=Timeframe.M5,
+                start_time=datetime(2026, 1, 5, 8, i * 5, tzinfo=timezone.utc),
+                end_time=datetime(2026, 1, 5, 8, (i + 1) * 5, tzinfo=timezone.utc),
+                open=price,
+                high=price,
+                low=price,
+                close=price,
+                tick_volume=1,
+                volume=1.0,
+                min_spread_pips=1.0,
+                max_spread_pips=1.0,
+                avg_spread_pips=1.0,
+                is_closed=True,
+                bar_index=i,
+            )
+        )
+    assert tf.is_ready("EURUSD") is True
+    assert tf.allows("EURUSD", SignalAction.SELL) is True
+    assert tf.allows("EURUSD", SignalAction.BUY) is False

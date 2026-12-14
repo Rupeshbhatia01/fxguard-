@@ -134,3 +134,41 @@ def test_execution_engine_rejects_thin_liquidity_and_close_signal() -> None:
     # CLOSE with no open positions is also rejected cleanly
     rej_close = engine.submit_signal(TradeSignal("EURUSD", SignalAction.CLOSE, t0))
     assert isinstance(rej_close, RejectedSignal)
+
+
+def test_break_even_protection_and_anti_hedging() -> None:
+    broker = DryRunBroker(
+        account_currency="USD",
+        break_even_trigger_pips=10.0,
+        break_even_offset_pips=1.0,
+    )
+    engine = ExecutionEngine(
+        market_filter=MarketConditionFilter(allowed_sessions=None, block_thin_liquidity=False),
+        broker=broker,
+        require_sweep=False,
+        allow_hedging=False,
+    )
+    t0 = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)
+    engine.on_tick(Tick("EURUSD", t0, 1.1000, 1.1001))
+
+    order = engine.submit_signal(
+        TradeSignal("EURUSD", SignalAction.BUY, t0, stop_loss_pips=10.0, take_profit_pips=30.0)
+    )
+    assert isinstance(order, ApprovedOrder)
+
+    # Opposite SELL signal while BUY is open is rejected when allow_hedging=False
+    rej_hedge = engine.submit_signal(
+        TradeSignal("EURUSD", SignalAction.SELL, t0, stop_loss_pips=10.0)
+    )
+    assert isinstance(rej_hedge, RejectedSignal)
+    assert any("opposite" in r.lower() for r in rej_hedge.reasons)
+
+    # Price moves +12 pips -> SL moves to break-even + 1 pip (1.1002)
+    engine.on_tick(Tick("EURUSD", t0 + timedelta(seconds=10), 1.1013, 1.1014))
+    pos = engine.broker.open_positions[0]
+    assert pos.stop_loss == pytest.approx(1.1002)
+
+    # Price pulls back to 1.1001 -> closes at +1 pip profit instead of -10 pip loss
+    res_be = engine.on_tick(Tick("EURUSD", t0 + timedelta(seconds=20), 1.1001, 1.1002))
+    assert len(res_be.closed_positions) == 1
+    assert res_be.closed_positions[0].realized_pnl > 0
